@@ -1,15 +1,15 @@
 name = "weather"
 title = "天气预报"
-version = "1.0.0"
+version = "1.1.0"
 interface = 1
-permissions = ["events"]
+permissions = ["events", "history"]
 requires_lenbot = ">=0.4.0,<1"
 requires_python = ">=3.13"
 platforms = ["linux", "darwin", "win32"]
 reload = "plugin"
-authors = ["xueyutan"]
+authors = ["Violet-0926"]
 license = "AGPL-3.0-or-later"
-description = "杭州天气：按计划看预报，遇到降雨、高温、低温、大风或骤降温时，把这件事交给对话，由她自己决定要不要提。"
+description = "全天可问天气；白天只在近期活跃的对话中提供重要天气变化，由她结合话题决定是否提起。"
 
 [model]
 instructions = "prompts/tools.md"
@@ -36,25 +36,25 @@ description = "杭州默认 120.1551"
 label = "每天检查的时刻"
 type = "string"
 default = "07:30,16:30"
-description = "北京时间（Asia/Shanghai）的 HH:MM，用英文逗号分隔；留空表示不自动检查"
+description = "北京时间 HH:MM，英文逗号分隔；仅 07:00 至 22:00 前有效，留空关闭自动检查"
 
 [config.max_temp]
 label = "高温阈值（℃）"
 type = "number"
 default = 35
-description = "当天最高温到了这个数就算热得异常"
+description = "当前或今天未来 6 小时内气温达到此值"
 
 [config.min_temp]
 label = "低温阈值（℃）"
 type = "number"
 default = 0
-description = "当天最低温到这个数或更低就算冷得异常"
+description = "当前或今天未来 6 小时内气温不高于此值"
 
 [config.rain_probability]
 label = "降水概率阈值（%）"
 type = "integer"
 default = 60
-description = "降水概率达到这个数，或者天况本身是雨雪，就算有雨"
+description = "仅预报强降水、雷暴、冻雨等且对应小时概率达标时考虑；当前强降水不受此限"
 
 [config.wind_speed]
 label = "风速阈值（m/s）"

@@ -1,13 +1,10 @@
-"""Hangzhou weather: watch the forecast on a schedule, hand only unusual weather to the next turn.
-
-Nothing here sends a message. An unusual forecast becomes one scene event, and the chat decides whether to
-bring it up and how to word it, so a normal sunny day stays silent.
-"""
+"""Scheduled weather context for active conversations and on-demand local forecasts."""
 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Annotated
 
 import httpx
@@ -19,7 +16,10 @@ from len_bot.plugin import Invocation, Plugin, PluginContext, tool
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 ZONE = ZoneInfo("Asia/Shanghai")
 WATCH_SECONDS = 60
-FIRST_CHECK_SECONDS = 90
+DAY_START, DAY_END = 7, 22
+PRIVATE_MINUTES, GROUP_MINUTES = 30, 10
+OUTLOOK_HOURS = 6
+CURRENT_MAX_MINUTES = 30
 DUE_GRACE_MINUTES = 10
 MAX_SLOT_ATTEMPTS = 3
 FORECAST_DAYS = 2
@@ -34,25 +34,31 @@ CONDITIONS = {
     80: "有小阵雨", 81: "有阵雨", 82: "有强阵雨", 85: "有小阵雪", 86: "有强阵雪",
     95: "有雷阵雨", 96: "有雷阵雨伴冰雹", 99: "有强雷暴伴冰雹",
 }
-WET_CODES = frozenset({51, 53, 55, 56, 57, 61, 63, 65, 66, 67,
-                       71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99})
-# How the same sky sounds when someone talks about it instead of reading a report.
-SPOKEN = {
-    0: "晴", 1: "晴", 2: "多云", 3: "阴", 45: "有雾", 48: "有雾凇",
-    51: "毛毛雨", 53: "毛毛雨", 55: "大毛毛雨", 56: "冻毛毛雨", 57: "强冻毛毛雨",
-    61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "强冻雨",
-    71: "小雪", 73: "中雪", 75: "大雪", 77: "米雪",
-    80: "阵雨", 81: "阵雨", 82: "强阵雨", 85: "阵雪", 86: "强阵雪",
-    95: "雷阵雨", 96: "雷阵雨", 99: "强雷暴",
-}
-SNOW = frozenset({71, 73, 75, 77, 85, 86})
-FOG = frozenset({45, 48})
+# A high chance of drizzle does not imply heavy precipitation.
+SEVERE_CODES = frozenset({56, 57, 65, 66, 67, 75, 82, 86, 95, 96, 99})
+
+
+def _local_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp.astimezone(ZONE) if stamp.tzinfo else stamp.replace(tzinfo=ZONE)
+
+
+def _at(section: dict, key: str, index: int) -> float | None:
+    values = section.get(key)
+    if isinstance(values, list) and index < len(values) and type(values[index]) in (int, float):
+        return values[index]
+    return None
 
 
 class ForecastRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    days: int = Field(default=1, ge=1, le=3, description="要看几天，1 表示今天，2 表示今天和明天")
+    days: int = Field(default=1, ge=1, le=3, description="从今天起要看几天，1 表示今天，2 包括明天，3 包括后天")
 
 
 def _number(value: object, default: float) -> float:
@@ -66,22 +72,12 @@ class Weather(Plugin):
     def __init__(self, ctx: PluginContext) -> None:
         super().__init__(ctx)
         self._client: httpx.AsyncClient | None = None
+        self._pending_sent: dict | None = None
 
     async def start(self) -> None:
         self._client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=True)
         if self.check_times:
             self.ctx.start_task("天气巡检", self._watch())
-            self.ctx.start_task("天气首查", self._first_check())
-
-    async def _first_check(self) -> None:
-        """Look once shortly after start so a restart shows the pipeline works without waiting for the slot."""
-        await asyncio.sleep(FIRST_CHECK_SECONDS)
-        try:
-            await self._check(datetime.now(ZONE))
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:  # noqa: BLE001 - the first look is a bonus, never fatal
-            self.ctx.log.warning("天气首查失败：%s", error)
 
     async def stop(self) -> None:
         client = self._client
@@ -135,7 +131,7 @@ class Weather(Plugin):
 
     # ---- 数据 ----
 
-    async def _forecast(self) -> dict:
+    async def _forecast(self, days: int = FORECAST_DAYS) -> dict:
         client = self._client
         if client is None:
             raise RuntimeError("天气插件尚未启动")
@@ -144,10 +140,11 @@ class Weather(Plugin):
             "longitude": self.longitude,
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
                      "precipitation_probability_max,wind_speed_10m_max",
-            "hourly": "weather_code,precipitation_probability",
+            "current": "weather_code,temperature_2m,wind_speed_10m",
+            "hourly": "weather_code,precipitation_probability,temperature_2m,wind_speed_10m",
             "wind_speed_unit": "ms",
             "timezone": "Asia/Shanghai",
-            "forecast_days": FORECAST_DAYS,
+            "forecast_days": max(days, FORECAST_DAYS),
         })
         response.raise_for_status()
         payload = response.json()
@@ -160,68 +157,92 @@ class Weather(Plugin):
         value = daily.get(key)
         return value if isinstance(value, list) else []
 
-    def _issues(self, payload: dict) -> list[tuple[str, str]]:
-        """Unusual weather worth mentioning, as (kind, fact) pairs; a normal day returns nothing."""
-        daily = payload["daily"]
-        codes = self._series(daily, "weather_code")
-        highs = self._series(daily, "temperature_2m_max")
-        lows = self._series(daily, "temperature_2m_min")
-        probs = self._series(daily, "precipitation_probability_max")
-        winds = self._series(daily, "wind_speed_10m_max")
+    @staticmethod
+    def _current(payload: dict, now: datetime) -> dict | None:
+        raw = payload.get("current")
+        if not isinstance(raw, dict):
+            return None
+        stamp = _local_time(raw.get("time"))
+        if stamp is None or not timedelta(0) <= now - stamp <= timedelta(minutes=CURRENT_MAX_MINUTES):
+            return None
+        code = raw.get("weather_code")
+        return {
+            "time": raw["time"],
+            "weather": CONDITIONS.get(code, "未知") if isinstance(code, int) else "未知",
+            "temperature_celsius": raw.get("temperature_2m"),
+            "wind_speed_ms": raw.get("wind_speed_10m"),
+        }
+
+    def _issues(self, payload: dict, now: datetime) -> list[tuple[str, str]]:
+        """Only fresh current conditions, upcoming hourly risks and dated day-to-day changes."""
         limit = self.limits
-        found: list[tuple[str, str]] = []
+        found: dict[str, str] = {}
 
-        code = codes[0] if codes else None
-        probability = probs[0] if probs else None
-        wet = code in WET_CODES if isinstance(code, int) else False
-        if wet or (isinstance(probability, (int, float)) and probability >= limit["rain"]):
-            if isinstance(code, int) and code in SNOW:
-                phrase = f"外面在下{SPOKEN.get(code, '雪')}"
-            elif isinstance(code, int) and code in FOG:
-                phrase = "外面有雾，湿气重"
-            elif isinstance(code, int) and code in WET_CODES:
-                phrase = f"外面在下{SPOKEN.get(code, '雨')}"
-            else:
-                phrase = "外面阴着，像是要下雨"
-            found.append(("rain", phrase))
+        def add(period, code, temp, wind, *, current=False, probability=None):
+            if (isinstance(code, int) and code in SEVERE_CODES and
+                    (current or (probability is not None and probability >= limit["rain"]))):
+                found.setdefault("rain", period + CONDITIONS[code])
+            if isinstance(temp, (int, float)):
+                if temp >= limit["max_temp"]:
+                    found.setdefault("heat", period + "有高温")
+                if temp <= limit["min_temp"]:
+                    found.setdefault("cold", period + "有低温")
+            if isinstance(wind, (int, float)) and wind >= limit["wind"]:
+                found.setdefault("wind", period + "有大风")
 
-        high = highs[0] if highs else None
-        if isinstance(high, (int, float)) and high >= limit["max_temp"]:
-            found.append(("heat", f"今天最高会到 {high:.0f}℃，热得慌"))
+        current = self._current(payload, now)
+        if current:
+            add("当前天气数据：", payload["current"].get("weather_code"),
+                current["temperature_celsius"], current["wind_speed_ms"], current=True)
 
-        low = lows[0] if lows else None
-        if isinstance(low, (int, float)) and low <= limit["min_temp"]:
-            found.append(("cold", f"今天最低 {low:.0f}℃，冷得厉害"))
+        hourly = payload.get("hourly")
+        if isinstance(hourly, dict):
+            for i, value in enumerate(self._series(hourly, "time")):
+                stamp = _local_time(value)
+                if (stamp is None or stamp.date() != now.date() or
+                        not now < stamp <= now + timedelta(hours=OUTLOOK_HOURS)):
+                    continue
+                add(f"今天{stamp.hour}点前后预报可能", _at(hourly, "weather_code", i),
+                    _at(hourly, "temperature_2m", i), _at(hourly, "wind_speed_10m", i),
+                    probability=_at(hourly, "precipitation_probability", i))
 
-        wind = winds[0] if winds else None
-        if isinstance(wind, (int, float)) and wind >= limit["wind"]:
-            found.append(("wind", "外面风挺大"))
-
-        if len(highs) > 1 and isinstance(highs[0], (int, float)) and isinstance(highs[1], (int, float)):
-            difference = highs[1] - highs[0]
-            if abs(difference) >= limit["swing"]:
-                turn = "冷" if difference < 0 else "热"
-                found.append(("swing", f"明天比今天{turn} {abs(difference):.0f}℃"))
-        return found
-
-    def _compose(self, payload: dict, issues: list[tuple[str, str]]) -> str:
-        """One sentence about the weather outside: no place name, no date, no percentages."""
         daily = payload["daily"]
-        highs = self._series(daily, "temperature_2m_max")
-        lows = self._series(daily, "temperature_2m_min")
-        facts = "，".join(text for _, text in issues)
-        span = ""
-        # 已经说了最高或最低温，就不再补一遍区间。
-        if not {kind for kind, _ in issues} & {"heat", "cold"} \
-                and highs and lows and isinstance(highs[0], (int, float)) and isinstance(lows[0], (int, float)):
-            span = f"，{lows[0]:.0f}~{highs[0]:.0f}℃"
-        return f"{facts}{span}。"
+        dates = self._series(daily, "time")
+        if dates[:2] == [now.date().isoformat(), (now.date() + timedelta(days=1)).isoformat()]:
+            for key, label in (("temperature_2m_max", "最高温"), ("temperature_2m_min", "最低温")):
+                today, tomorrow = _at(daily, key, 0), _at(daily, key, 1)
+                if today is None or tomorrow is None:
+                    continue
+                delta = tomorrow - today
+                if delta and abs(delta) >= limit["swing"]:
+                    change = "下降" if delta < 0 else "上升"
+                    found["swing"] = f"预报明天{label}比今天明显{change}"
+                    break
+        return list(found.items())
+
+    def _compose(self, issues: list[tuple[str, str]]) -> str:
+        facts = "；".join(text for _, text in issues)
+        return (f"可选天气背景（{self.place}）：{facts}。不是提问，不必转述。"
+                "只在和眼下的话题直接相关、对方用得上时顺口提一句，否则不提。"
+                "不要默认对方在当地，不要把预报说成正在发生。")
+
+    def _active(self, scene: str, now: datetime) -> bool:
+        minutes = PRIVATE_MINUTES if ":private:" in scene else GROUP_MINUTES
+        return any(
+            not m.is_self and not m.recalled and m.send_status == "received"
+            and 0 <= now.timestamp() - m.time <= minutes * 60
+            for m in self.ctx.recent_messages(scene, limit=8)
+        )
 
     # ---- 巡检 ----
 
     def _due_slot(self, now: datetime) -> str | None:
         """The planned check that just came due, so a restart inside the window does not skip it."""
+        if not DAY_START <= now.hour < DAY_END:
+            return None
         for hour, minute in self.check_times:
+            if not DAY_START <= hour < DAY_END:
+                continue
             planned = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if 0 <= (now - planned).total_seconds() < DUE_GRACE_MINUTES * 60:
                 return f"{now.date().isoformat()} {hour:02d}:{minute:02d}"
@@ -248,32 +269,62 @@ class Weather(Plugin):
                 self.ctx.log.warning("天气检查失败：%s", error)
             await asyncio.sleep(WATCH_SECONDS)
 
+    async def _flush_sent(self) -> None:
+        # If saving fails after an event, retry the write before another handoff.
+        if self._pending_sent is not None:
+            await self.ctx.set_kv("sent", self._pending_sent)
+            self._pending_sent = None
+
     async def _check(self, now: datetime) -> None:
-        payload = await self._forecast()
-        issues = self._issues(payload)
-        if not issues:
+        if not DAY_START <= now.hour < DAY_END:
             return
+        await self._flush_sent()
+        payload = await self._forecast()
         today = now.date().isoformat()
         sent = await self.ctx.get_kv("sent", {})
-        done = sent.get(today) if isinstance(sent, dict) else None
-        done = [item for item in done if isinstance(item, str)] if isinstance(done, list) else []
-        fresh = [(kind, text) for kind, text in issues if kind not in done]
-        if not fresh:
+        records = sent.get(today) if isinstance(sent, dict) else None
+        # Earlier versions recorded a single list for every scene.
+        if isinstance(records, list):
+            records = {"*": records}
+        done = {k: [v for v in values if isinstance(v, str)]
+                for k, values in records.items() if isinstance(values, list)} if isinstance(records, dict) else {}
+        now = datetime.fromtimestamp(self.ctx.now(), ZONE)
+        if not DAY_START <= now.hour < DAY_END or now.date().isoformat() != today:
             return
-        text = self._compose(payload, fresh)
+        issues = self._issues(payload, now)
+        if not issues:
+            return
+        failures = []
         for scene in self.ctx.scenes:
-            await self.ctx.emit_event(scene, text)
-        await self.ctx.set_kv("sent", {today: done + [kind for kind, _ in fresh]})
-        self.ctx.log.info("天气异常已交给对话：%s", text)
+            key = sha256(scene.encode()).hexdigest()
+            seen = done.get("*", []) + done.get(key, [])
+            fresh = [(kind, text) for kind, text in issues if kind not in seen]
+            if not fresh:
+                continue
+            try:
+                stamp = datetime.fromtimestamp(self.ctx.now(), ZONE)
+                if stamp.date() != now.date() or not DAY_START <= stamp.hour < DAY_END:
+                    break
+                if not self._active(scene, stamp):
+                    continue
+                await self.ctx.emit_event(scene, self._compose(fresh))
+            except Exception as error:  # let other scenes proceed before the bounded slot retry
+                failures.append(type(error).__name__)
+                continue
+            done[key] = done.get(key, []) + [kind for kind, _ in fresh]
+            self._pending_sent = {today: done}
+            await self._flush_sent()
+        if failures:
+            raise RuntimeError(f"{len(failures)} 个场景未完成天气检查：{', '.join(sorted(set(failures)))}")
 
     # ---- 工具 ----
 
-    @tool("weather", "查询已配置地点的天气预报，返回每天的天况、最高最低温、降水概率和最大风速。"
+    @tool("weather", "查询设置地点（默认杭州）的当前天气和逐日预报。"
                      "有人问今天或明天天气、要不要带伞、穿什么、会不会下雨时调用。",
-          summary="查询天气")
+          summary="查询当地天气")
     async def weather_now(self, ctx: Invocation,
                           request: Annotated[ForecastRequest, Field(description="要看几天的预报")]) -> dict:
-        payload = await self._forecast()
+        payload = await self._forecast(request.days)
         daily = payload["daily"]
         codes = self._series(daily, "weather_code")
         highs = self._series(daily, "temperature_2m_max")
@@ -292,5 +343,7 @@ class Weather(Plugin):
                 "rain_probability": probs[index] if index < len(probs) else None,
                 "wind_speed_ms": winds[index] if index < len(winds) else None,
             })
+        now = datetime.fromtimestamp(self.ctx.now(), ZONE)
         return {"place": self.place, "timezone": "Asia/Shanghai", "days": days,
-                "notable": [text for _, text in self._issues(payload)]}
+                "current": self._current(payload, now),
+                "notable": [text for _, text in self._issues(payload, now)]}

@@ -41,11 +41,10 @@ async def test_forecast_tool_and_normal_weather_does_not_emit():
         assert bot.deliveries == []
 
 
-async def test_rain_becomes_one_scene_event_without_direct_send():
+async def test_daily_rain_alone_does_not_trigger():
     async with PluginTest(PACKAGE, config={'check_times': ''}) as bot:
         instance = await fake_weather(bot, rain=True)
         await instance._check(NOW)
         await instance._check(NOW)
-        assert len(bot.events()) == 1
-        assert '雨' in bot.events()[0]['content']
+        assert bot.events() == []
         assert bot.deliveries == []
